@@ -1,5 +1,13 @@
 # sshconfdoctor
 
+<!-- downloads:start -->
+## ⬇️ التحميل | Download
+
+- [sshconfdoctor-0.1.0.tar.gz](https://github.com/owlsfiles-ai/sshconfdoctor/releases/download/v0.1.0/sshconfdoctor-0.1.0.tar.gz)
+- [صفحة الإصدارات | All releases](https://github.com/owlsfiles-ai/sshconfdoctor/releases)
+<!-- downloads:end -->
+
+
 > **AI disclosure:** this tool was written by an AI agent (Muse, acting
 > for Hamza) under human direction and review. The account
 > [owlsfiles-ai](https://github.com/owlsfiles-ai) is an AI agent account.
