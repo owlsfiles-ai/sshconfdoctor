@@ -19,7 +19,7 @@ import shlex
 import stat
 import sys
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 # Keywords that accumulate instead of first-wins (ssh_config(5)).
 MULTI = {"identityfile", "certificatefile", "localforward",
@@ -147,7 +147,8 @@ def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None):
             current = {"patterns": pats, "file": path,
                        "line": lineno, "options": []}
             blocks.append(current)
-            if "exec" in criteria:
+            if any(c == "exec" or c.startswith("exec=")
+                   for c in criteria):
                 findings.append(Finding(
                     "warning", "%s:%d" % (path, lineno),
                     "Match exec runs a shell command on every ssh "
@@ -281,6 +282,10 @@ def _check_identity(val, where, ssh_home, findings, certificate=False):
             "warning", where,
             "IdentityFile points at a public key (.pub): that only "
             "works when the private key is loaded in ssh-agent"))
+        if not os.path.exists(path):
+            findings.append(Finding(
+                "error", where,
+                "IdentityFile %s does not exist" % token))
         return
     if not os.path.exists(path):
         findings.append(Finding(
@@ -303,11 +308,13 @@ def _check_identity(val, where, ssh_home, findings, certificate=False):
 
 
 def _pattern_matches(pattern, alias):
+    """OpenSSH host patterns: * and ? only, case-sensitive; [ ] is
+    literal (verified against ssh -G), unlike fnmatch."""
     if pattern.startswith("!"):
         return False
-    if "*" not in pattern and "?" not in pattern:
-        return pattern == alias
-    return fnmatch.fnmatchcase(alias, pattern)
+    rx = "".join(".*" if c == "*" else "." if c == "?"
+                 else __import__("re").escape(c) for c in pattern)
+    return __import__("re").fullmatch(rx, alias) is not None
 
 
 def _check_shadowing(blocks, findings):
@@ -338,7 +345,7 @@ def _check_shadowing(blocks, findings):
             # later block specifically targets this alias.
             specific = bool(pats) and any(
                 p == alias or (p != "*" and not p.startswith(("!", "<"))
-                               and fnmatch.fnmatchcase(alias, p))
+                               and _pattern_matches(p, alias))
                 for p in pats)
             for opt in b["options"]:
                 flat.append((opt[4], specific, opt))
@@ -385,9 +392,8 @@ def _check_proxyjump(blocks, findings):
     # "Host *" ProxyJump applies to the bastion itself (classic loop).
     graph, where_of = {}, {}
     for alias in aliases:
-        ordered = sorted(blocks, key=lambda b: min(
-            (o[4] for o in b["options"]), default=0))
-        for b in ordered:
+        flat = []
+        for b in blocks:
             pats = b["patterns"]
             applies = pats is None or any(
                 _pattern_matches(p, alias) for p in pats)
@@ -396,13 +402,11 @@ def _check_proxyjump(blocks, findings):
                 applies = False
             if not applies:
                 continue
-            hit = [(v, f, l) for k, v, f, l, _s in sorted(
-                b["options"], key=lambda o: o[4]) if k == "proxyjump"]
-            if hit:
-                val, path, lineno = hit[0]
-                graph[alias] = _jump_targets(val)
-                where_of[alias] = "%s:%d" % (path, lineno)
-                break
+            flat.extend(o for o in b["options"] if o[0] == "proxyjump")
+        if flat:
+            _k, val, path, lineno, _s = min(flat, key=lambda o: o[4])
+            graph[alias] = _jump_targets(val)
+            where_of[alias] = "%s:%d" % (path, lineno)
     WHITE, GREY, BLACK = 0, 1, 2
     color = {n: WHITE for n in graph}
 
@@ -439,7 +443,19 @@ def main(argv=None):
     home = os.path.expanduser("~")
     rows = [f.dict() for f in findings]
     if args.share and home:
-        rows = json.loads(json.dumps(rows).replace(home, "~"))
+        def _redact(obj):
+            if isinstance(obj, str):
+                if obj == home:
+                    return "~"
+                if obj.startswith(home + "/"):
+                    return "~" + obj[len(home):]
+                return obj.replace(home + "/", "~/")
+            if isinstance(obj, dict):
+                return {k: _redact(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_redact(v) for v in obj]
+            return obj
+        rows = _redact(rows)
     if args.json:
         print(json.dumps({"version": VERSION, "findings": rows},
                          indent=2, ensure_ascii=False))

@@ -172,6 +172,25 @@ class Audit(unittest.TestCase):
         self.assertTrue(any("never remembered" in m for m in msgs))
         self.assertTrue(any("ForwardX11" in m for m in msgs))
 
+    def test_missing_pub_is_error(self):
+        self.write("Host a\n  IdentityFile %s/gone.pub\n" % self.dir)
+        findings, _ = scd.audit(self.cfg, home=self.dir, ssh_home=self.dir)
+        self.assertTrue(any(f.level == "error" and "does not exist"
+                            in f.message for f in findings))
+
+    def test_match_exec_equals_form_warns(self):
+        self.write("Match exec=/bin/true\n  User x\n")
+        findings, _ = scd.audit(self.cfg, home=self.dir, ssh_home=self.dir)
+        self.assertTrue(any("Match exec" in f.message for f in findings))
+
+    def test_host_pattern_brackets_and_case_are_literal(self):
+        # verified against ssh -G: Host web[12] does not match web1,
+        # Host FOO does not match foo
+        self.assertFalse(scd._pattern_matches("web[12]", "web1"))
+        self.assertTrue(scd._pattern_matches("web[12]", "web[12]"))
+        self.assertFalse(scd._pattern_matches("FOO", "foo"))
+        self.assertTrue(scd._pattern_matches("web*", "web1"))
+
     def test_main_exit_codes(self):
         self.write("Host a\n  StrictHostKeyChecking no\n")
         self.assertEqual(scd.main([self.cfg]), 1)

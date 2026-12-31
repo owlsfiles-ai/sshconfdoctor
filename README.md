@@ -67,3 +67,7 @@ usage errors. Nothing is written, connected to, or executed.
 ## License
 
 MIT. Small tool, maximum spread.
+
+## Changelog
+
+- 0.1.1: a missing `.pub` IdentityFile is now an error (was warning only); `Match exec=...` is detected; Host patterns follow OpenSSH exactly (`*`/`?` only, case-sensitive, `[ ]` literal — verified against `ssh -G`); ProxyJump first-value uses option sequence; `--share` redaction respects path boundaries.
