@@ -200,3 +200,60 @@ class Audit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Regression012(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(); os.chmod(self.dir, 0o700)
+        self.cfg = os.path.join(self.dir, "config")
+    def write(self, text, name="config", mode=0o600):
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as f: f.write(text)
+        os.chmod(path, mode); return path
+    def msgs(self):
+        return [(f.level, f.message) for f in
+                scd.audit(self.cfg, home=self.dir, ssh_home=self.dir)[0]]
+    def test_conditional_include_host_still_audited(self):
+        self.write("Host web\n  StrictHostKeyChecking no\n"
+                   "  IdentityFile %s/nope\n" % self.dir, "extra.conf")
+        self.write("Host *\n  Include extra.conf\n")
+        m = self.msgs()
+        self.assertTrue(any("impersonate" in x for _, x in m))
+        self.assertTrue(any("does not exist" in x for _, x in m))
+    def test_dead_dangerous_is_warning_not_error(self):
+        self.write("Host *\n  StrictHostKeyChecking yes\n"
+                   "Host web\n  StrictHostKeyChecking no\n")
+        m = self.msgs()
+        self.assertTrue(any(l == "warning" and "impersonate" in x
+                            for l, x in m))
+        self.assertFalse(any(l == "error" and "impersonate" in x
+                             for l, x in m))
+    def test_match_final_does_not_shadow_first_pass(self):
+        self.write("Match final all\n  User final-user\n"
+                   "Host web\n  User deploy\n")
+        self.assertFalse(any("never takes effect" in x
+                             for _, x in self.msgs()))
+    def test_wildcard_only_and_repeated_star_shadow(self):
+        self.write("Host *\n  User root\nHost *.corp\n  User deploy\n")
+        self.assertTrue(any("never takes effect" in x
+                            for _, x in self.msgs()))
+        self.write("Host *\n  User root\nHost *\n  User deploy\n")
+        self.assertTrue(any("never takes effect" in x
+                            for _, x in self.msgs()))
+    def test_proxyjump_target_self_loop(self):
+        self.write("Host *\n  ProxyJump bastion\n"
+                   "Host web\n  ProxyJump bastion\n")
+        self.assertTrue(any("cycle" in x for _, x in self.msgs()))
+    def test_port_unicode_no_crash_and_booleans(self):
+        self.write("Host a\n  Port \u00b2\n  ForwardAgent off\n"
+                   "  ForwardX11 on\n  ListenAddress 0.0.0.0\n")
+        m = self.msgs()
+        self.assertTrue(any("not 1-65535" in x for _, x in m))
+        self.assertFalse(any("ForwardAgent" in x for _, x in m))
+        self.assertTrue(any("ForwardX11" in x for _, x in m))
+        self.assertTrue(any("sshd_config" in x for _, x in m))
+    def test_included_writable_config_is_error(self):
+        self.write("Host a\n  User x\n", "extra.conf", 0o666)
+        self.write("Include extra.conf\n")
+        self.assertTrue(any(l == "error" and "group/other-writable" in x
+                            for l, x in self.msgs()))

@@ -55,13 +55,15 @@ usage errors. Nothing is written, connected to, or executed.
 - It does not evaluate `Match` criteria (except flagging `Match exec`),
   resolve `%`-tokens in paths, or know your OpenSSH version's newest
   keywords — unknown keywords are deliberately not flagged.
-- Pattern matching for shadowing uses shell-style globs on aliases;
+- Pattern matching for shadowing follows OpenSSH (`*`/`?` only,
+  case-sensitive, `[ ]` literal) on literal and representative
+  wildcard aliases plus ProxyJump targets;
   a `HostName`-based match is out of scope.
 - Prior art: `ssh -G host` shows the effective config for one host;
   browser config linters check pasted text; sshd-lint audits the
   *server* config. None combine on-disk key/permission/Include checks
   with first-wins shadowing for the client file. That combination is
-  this tool's whole claim — value to users self-scored ~58/100 after a hostile red-team round (first draft scored 40/100: false ERRORs on valid client keywords, broken Include context, wrong relative-path resolution - all fixed with regression tests, 20/20):
+  this tool's whole claim — value to users self-scored ~58/100 after a hostile red-team round (first draft scored 40/100: false ERRORs on valid client keywords, broken Include context, wrong relative-path resolution - all fixed with regression tests, 30/30):
   narrow, but the failures it catches are silent and common.
 
 ## License
@@ -71,3 +73,20 @@ MIT. Small tool, maximum spread.
 ## Changelog
 
 - 0.1.1: a missing `.pub` IdentityFile is now an error (was warning only); `Match exec=...` is detected; Host patterns follow OpenSSH exactly (`*`/`?` only, case-sensitive, `[ ]` literal — verified against `ssh -G`); ProxyJump first-value uses option sequence; `--share` redaction respects path boundaries.
+
+- 0.1.2 (hostile red-team round): conditional `Include` host blocks
+  are audited instead of dropped; a dangerous value shadowed by an
+  earlier unconditional value is a warning, not an effective error;
+  every config file read (including included ones) is checked for
+  group/other-writable mode and owner, and identity files for type,
+  owner and owner-readability; `Match final` no longer shadows
+  first-pass values and `CanonicalizeHostname`/`Match canonical`
+  warn that the model is incomplete; wildcard-only and repeated
+  `Host *` shadowing and ProxyJump-target self-loops are detected;
+  ASCII-only `Port` (Unicode digits no longer crash or pass);
+  `ForwardAgent off` is safe, `ForwardX11 on`/`ForwardX11Trusted`
+  are flagged, more sshd-only keywords recognised; regular-file,
+  size and file-count caps; iterative pattern matching and
+  ProxyJump DFS; control characters escaped in text output.
+  `--share` redacts the home path only: host aliases and other
+  paths remain, so review before pasting.

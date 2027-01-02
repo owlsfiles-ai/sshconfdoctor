@@ -19,7 +19,7 @@ import shlex
 import stat
 import sys
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 # Keywords that accumulate instead of first-wins (ssh_config(5)).
 MULTI = {"identityfile", "certificatefile", "localforward",
@@ -31,7 +31,12 @@ SERVER_ONLY = {"permitrootlogin", "allowusers", "denyusers",
                "allowgroups", "denygroups", "authorizedkeysfile",
                "usepam", "x11forwarding", "permitopen", "maxauthtries",
                "clientaliveinterval", "logingracetime", "banner",
-               "subsystem", "forcecommand", "chrootdirectory"}
+               "subsystem", "forcecommand", "chrootdirectory",
+               "listenaddress", "hostkey", "acceptenv", "strictmodes",
+               "maxsessions", "permittty", "authorizedkeyscommand",
+               "allowtcpforwarding", "maxstartups",
+               "authenticationmethods", "allowagentforwarding",
+               "allowstreamlocalforwarding"}
 
 
 class Finding:
@@ -43,9 +48,20 @@ class Finding:
                 "message": self.message}
 
 
-def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None):
+MAX_FILE_BYTES = 5_000_000
+MAX_FILES = 512
+
+def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None,
+               counter=None):
     if seq is None:
         seq = [0]
+    if counter is None:
+        counter = [0]
+    counter[0] += 1
+    if counter[0] > MAX_FILES:
+        findings.append(Finding("error", path,
+                                "too many included files; stopped"))
+        return []
     """Return list of blocks: {patterns, file, line, options:[(kw,val,file,line)]}.
 
     Include is expanded in place (OpenSSH splices it where it appears).
@@ -62,8 +78,28 @@ def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None):
         findings.append(Finding("error", path, "Include cycle"))
         return blocks
     try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            findings.append(Finding("error", path,
+                                    "config is not a regular file"))
+            return blocks
+        if st.st_size > MAX_FILE_BYTES:
+            findings.append(Finding("error", path,
+                                    "config file too large; not read"))
+            return blocks
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            findings.append(Finding(
+                "error", path,
+                "config is group/other-writable (mode %03o); anyone who "
+                "can edit it controls your ProxyCommand"
+                % stat.S_IMODE(st.st_mode)))
+        if st.st_uid not in (0, os.geteuid()):
+            findings.append(Finding(
+                "warning", path,
+                "config owned by uid %d, not you or root; ssh may "
+                "reject it (bad owner)" % st.st_uid))
         with open(path, "rb") as f:
-            raw_bytes = f.read()
+            raw_bytes = f.read(MAX_FILE_BYTES + 1)
         if raw_bytes.startswith(b"\xef\xbb\xbf"):
             findings.append(Finding(
                 "error", path,
@@ -74,6 +110,7 @@ def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None):
         return blocks
     current = {"patterns": None, "file": path, "line": 0, "options": []}
     blocks.append(current)
+    current_final = False
     for lineno, raw in enumerate(lines, 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -107,26 +144,41 @@ def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None):
                     "top-level hosts; verify with ssh -G"))
             saved = current
             for pattern in _split_value(val):
+                if "%h" in pattern or "%r" in pattern:
+                    findings.append(Finding(
+                        "warning", "%s:%d" % (path, lineno),
+                        "Include %r uses a per-host token; not followed "
+                        "statically" % pattern))
+                    continue
+                pattern = (pattern.replace("%%", "\0")
+                           .replace("%d", os.path.expanduser("~"))
+                           .replace("%u", os.environ.get("USER", ""))
+                           .replace("\0", "%"))
                 expanded = os.path.expanduser(pattern)
                 if not os.path.isabs(expanded):
                     expanded = os.path.join(base_dir, expanded)
-                matches = sorted(glob.glob(expanded))
+                matches = sorted(glob.glob(expanded, include_hidden=True))
                 if not matches:
                     findings.append(Finding(
                         "warning", "%s:%d" % (path, lineno),
                         "Include %r matched no files; settings you think "
                         "are loaded are not" % pattern))
-                for m in matches:
-                    if os.path.isdir(m):
-                        continue  # ssh silently ignores directories
+                files = [m for m in matches if not os.path.isdir(m)]
+                if matches and not files:
+                    findings.append(Finding(
+                        "warning", "%s:%d" % (path, lineno),
+                        "Include %r matched only directories; no "
+                        "settings were loaded" % pattern))
+                for m in files:
                     sub = parse_file(m, base_dir, findings, depth + 1,
-                                     stack + (real,), seq)
+                                     stack + (real,), seq, counter)
                     for b in sub:
                         if b["patterns"] is None:
                             saved["options"].extend(b["options"])
-                        elif conditional:
-                            pass  # not top-level hosts (warned above)
                         else:
+                            # Conditional or not, keep the block so its
+                            # dangerous options/keys are still audited;
+                            # the warning above marks the condition.
                             blocks.append(b)
             current = saved  # context after Include is the includer's
             continue
@@ -135,9 +187,10 @@ def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None):
                 findings.append(Finding(
                     "error", "%s:%d" % (path, lineno),
                     "Host with no pattern; ssh aborts"))
-            current = {"patterns": val.split(), "file": path,
-                       "line": lineno, "options": []}
+            current = {"patterns": [t.strip('"') for t in val.split()],
+                       "file": path, "line": lineno, "options": []}
             blocks.append(current)
+            current_final = False
             continue
         if key == "match":
             criteria = val.lower().split()
@@ -147,6 +200,13 @@ def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None):
             current = {"patterns": pats, "file": path,
                        "line": lineno, "options": []}
             blocks.append(current)
+            current_final = "final" in criteria
+            if "canonical" in criteria:
+                findings.append(Finding(
+                    "warning", "%s:%d" % (path, lineno),
+                    "Match canonical is evaluated after hostname "
+                    "canonicalization; this audit's model is incomplete "
+                    "for it"))
             if any(c == "exec" or c.startswith("exec=")
                    for c in criteria):
                 findings.append(Finding(
@@ -161,7 +221,10 @@ def parse_file(path, base_dir, findings, depth=0, stack=(), seq=None):
                 % kw))
             continue
         seq[0] += 1
-        current["options"].append((key, val, path, lineno, seq[0]))
+        # Match final runs in a second pass: it never beats a value
+        # obtained in the first pass, wherever it sits in the file.
+        order = seq[0] + (10 ** 9 if current_final else 0)
+        current["options"].append((key, val, path, lineno, order))
     return blocks
 
 
@@ -195,19 +258,26 @@ def audit(config_path, home=None, ssh_home=None):
             "warning", ssh_dir,
             "config directory is group/other-writable (mode %03o)"
             % _mode(ssh_dir)))
-    if _mode(config_path) & 0o022:
-        findings.append(Finding(
-            "warning", config_path,
-            "config is group/other-writable (mode %03o); anyone who can "
-            "edit it controls your ProxyCommand" % _mode(config_path)))
     blocks = parse_file(config_path, ssh_home, findings)
 
+    # First unconditional value per keyword: a dangerous later value
+    # that can never take effect is a warning, not an effective error.
+    first_uncond = {}
+    for b in blocks:
+        if b["patterns"] is None or b["patterns"] == ["*"]:
+            for k2, _v2, _p2, _l2, s2 in b["options"]:
+                if k2 not in first_uncond or s2 < first_uncond[k2]:
+                    first_uncond[k2] = s2
     # Per-option checks + identity files on disk.
     for b in blocks:
+        if b["patterns"] and all(p.startswith("!") for p in b["patterns"]):
+            continue  # negated-only block can never apply
         for key, val, path, lineno, _seq in b["options"]:
             where = "%s:%d" % (path, lineno)
-            v = val.split("#")[0].strip() if key in (
-                "port", "stricthostkeychecking", "forwardagent") else val
+            v = val.split()[0] if val.split() else val
+            shadowed_dead = (key in first_uncond
+                             and _seq > first_uncond[key]
+                             and b["patterns"] not in (None, ["*"]))
             if key in SERVER_ONLY:
                 findings.append(Finding(
                     "error", where,
@@ -215,13 +285,13 @@ def audit(config_path, home=None, ssh_home=None):
                     "config ssh aborts with 'Bad configuration option'"
                     % key))
             elif key == "port":
-                if not v.lstrip("+").isdigit() or not (
+                if not (v.isascii() and v.isdigit()) or not (
                         1 <= int(v) <= 65535):
                     findings.append(Finding(
                         "error", where, "Port %r is not 1-65535" % v))
             elif key == "stricthostkeychecking" and v.lower() in ("no", "off"):
                 findings.append(Finding(
-                    "error", where,
+                    "warning" if shadowed_dead else "error", where,
                     "StrictHostKeyChecking %s: any machine can impersonate "
                     "this host; use accept-new if you must" % v))
             elif key in ("userknownhostsfile", "globalknownhostsfile"):
@@ -232,15 +302,16 @@ def audit(config_path, home=None, ssh_home=None):
                         "%s %s: host keys are never remembered, so a "
                         "swapped key is undetectable" % (key, val)))
             elif key == "forwardagent" and v.lower() not in (
-                    "no", "false"):
+                    "no", "false", "off"):
                 findings.append(Finding(
                     "warning", where,
                     "ForwardAgent %s: root on the remote host can use "
                     "your agent to impersonate you elsewhere" % v))
-            elif key == "forwardx11" and v.lower() in ("yes", "true"):
+            elif key in ("forwardx11", "forwardx11trusted") and \
+                    v.lower() in ("yes", "true", "on"):
                 findings.append(Finding(
                     "warning", where,
-                    "ForwardX11 yes: remote programs can read your "
+                    "ForwardX11/Trusted yes: remote programs can read your "
                     "screen/keyboard via X11; prefer ForwardX11Trusted "
                     "only where needed, or off"))
             elif key == "knownhostscommand":
@@ -258,6 +329,12 @@ def audit(config_path, home=None, ssh_home=None):
                     "warning", where,
                     "ProxyCommand executes a shell command on connect; "
                     "verify it is yours"))
+            elif key == "canonicalizehostname" and v.lower() != "no":
+                findings.append(Finding(
+                    "warning", where,
+                    "CanonicalizeHostname %s rewrites the host name "
+                    "before Host matching; shadowing/ProxyJump results "
+                    "here are incomplete" % v))
             elif key == "identityfile":
                 _check_identity(val, where, ssh_home, findings)
             elif key == "certificatefile":
@@ -272,8 +349,18 @@ def audit(config_path, home=None, ssh_home=None):
 def _check_identity(val, where, ssh_home, findings, certificate=False):
     toks = _split_value(val)
     token = toks[0] if toks else ""
-    if "%" in token or token in ("/dev/null", "none"):
-        return  # %-tokens cannot resolve statically; /dev/null = none
+    if token in ("/dev/null", "none"):
+        return
+    if "%h" in token or "%r" in token or "%n" in token:
+        findings.append(Finding(
+            "warning", where,
+            "IdentityFile %s uses a per-host token; not checked "
+            "statically" % token))
+        return
+    token = (token.replace("%%", "\0")
+             .replace("%d", os.path.expanduser("~"))
+             .replace("%u", os.environ.get("USER", ""))
+             .replace("\0", "%"))
     path = os.path.expanduser(token)
     if not os.path.isabs(path):
         path = os.path.join(ssh_home, path)
@@ -295,9 +382,33 @@ def _check_identity(val, where, ssh_home, findings, certificate=False):
         return
     if os.path.isdir(path):
         findings.append(Finding(
-            "error", where, "IdentityFile %s is a directory" % token))
+            "error", where, "%s %s is a directory"
+            % ("CertificateFile" if certificate else "IdentityFile",
+               token)))
         return
-    mode = _mode(path)  # stat only; contents are never read
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        findings.append(Finding("error", where, "cannot stat %s: %s"
+                                % (token, e.strerror)))
+        return
+    if not stat.S_ISREG(st.st_mode):
+        findings.append(Finding(
+            "error", where, "%s %s is not a regular file"
+            % ("CertificateFile" if certificate else "IdentityFile",
+               token)))
+        return
+    if not certificate and st.st_uid not in (0, os.geteuid()):
+        findings.append(Finding(
+            "warning", where,
+            "private key %s owned by uid %d, not you; ssh may ignore "
+            "it" % (token, st.st_uid)))
+    mode = stat.S_IMODE(st.st_mode)  # stat only; contents never read
+    if not certificate and not mode & 0o400:
+        findings.append(Finding(
+            "error", where,
+            "private key %s mode %03o is not owner-readable; ssh "
+            "cannot load it" % (token, mode)))
     if certificate:
         return
     if mode & 0o077:
@@ -309,12 +420,26 @@ def _check_identity(val, where, ssh_home, findings, certificate=False):
 
 def _pattern_matches(pattern, alias):
     """OpenSSH host patterns: * and ? only, case-sensitive; [ ] is
-    literal (verified against ssh -G), unlike fnmatch."""
+    literal. Iterative DP, so *-heavy patterns cannot backtrack."""
     if pattern.startswith("!"):
         return False
-    rx = "".join(".*" if c == "*" else "." if c == "?"
-                 else __import__("re").escape(c) for c in pattern)
-    return __import__("re").fullmatch(rx, alias) is not None
+    # dp[j] = pattern prefix matches alias[:j]
+    dp = [True] + [False] * len(alias)
+    for pc in pattern:
+        ndp = [False] * (len(alias) + 1)
+        if pc == "*":
+            seen = False
+            for j in range(len(alias) + 1):
+                seen = seen or dp[j]
+                ndp[j] = seen
+        elif pc == "?":
+            for j in range(1, len(alias) + 1):
+                ndp[j] = dp[j - 1]
+        else:
+            for j in range(1, len(alias) + 1):
+                ndp[j] = dp[j - 1] and alias[j - 1] == pc
+        dp = ndp
+    return dp[len(alias)]
 
 
 def _check_shadowing(blocks, findings):
@@ -325,9 +450,14 @@ def _check_shadowing(blocks, findings):
     for b in blocks:
         if b["patterns"]:
             for p in b["patterns"]:
-                if p not in ("*",) and not p.startswith(("!", "<")) \
-                        and "*" not in p and "?" not in p:
-                    aliases.append(p)
+                if p.startswith(("!", "<")):
+                    continue
+                # Representative alias so wildcard-only configs and
+                # repeated Host * are still audited.
+                aliases.append(p.replace("*", "x").replace("?", "x"))
+        for k2, v2, _p2, _l2, _s2 in b["options"]:
+            if k2 == "proxyjump":
+                aliases.extend(_jump_targets(v2))
     for alias in sorted(set(aliases)):
         seen = {}
         flat = []
@@ -347,20 +477,22 @@ def _check_shadowing(blocks, findings):
                 p == alias or (p != "*" and not p.startswith(("!", "<"))
                                and _pattern_matches(p, alias))
                 for p in pats)
+            uncond = pats is None or pats == ["*"]
             for opt in b["options"]:
-                flat.append((opt[4], specific, opt))
-        for _seq, specific, (key, val, path, lineno, _s) in sorted(flat):
+                flat.append((opt[4], specific, uncond, opt))
+        for _seq, specific, uncond, (key, val, path, lineno, _s) in \
+                sorted(flat):
             if key in MULTI:
                 continue
-            if key in seen and specific:
-                f0, l0 = seen[key]
+            if key in seen and (specific or (uncond and seen[key][2])):
+                f0, l0 = seen[key][0], seen[key][1]
                 findings.append(Finding(
                     "warning", "%s:%d" % (path, lineno),
                     "for host %r, %s here never takes effect: first "
                     "value wins and %s:%d already set it"
                     % (alias, key, f0, l0)))
             elif key not in seen:
-                seen[key] = (path, lineno)
+                seen[key] = (path, lineno, uncond)
 
 
 def _jump_targets(val):
@@ -385,9 +517,15 @@ def _check_proxyjump(blocks, findings):
     for b in blocks:
         if b["patterns"]:
             for p in b["patterns"]:
-                if "*" not in p and "?" not in p and \
-                        not p.startswith(("!", "<")) and p not in aliases:
-                    aliases.append(p)
+                if not p.startswith(("!", "<")):
+                    rep = p.replace("*", "x").replace("?", "x")
+                    if rep not in aliases:
+                        aliases.append(rep)
+        for k2, v2, _p2, _l2, _s2 in b["options"]:
+            if k2 == "proxyjump":
+                for t in _jump_targets(v2):
+                    if t not in aliases:
+                        aliases.append(t)
     # Effective ProxyJump per alias: first matching block wins, and a
     # "Host *" ProxyJump applies to the bastion itself (classic loop).
     graph, where_of = {}, {}
@@ -409,23 +547,31 @@ def _check_proxyjump(blocks, findings):
             where_of[alias] = "%s:%d" % (path, lineno)
     WHITE, GREY, BLACK = 0, 1, 2
     color = {n: WHITE for n in graph}
-
-    def visit(node, trail):
-        color[node] = GREY
-        for nxt in graph.get(node, []):
-            if nxt not in graph:
-                continue
-            if color[nxt] == GREY:
-                findings.append(Finding(
-                    "error", where_of.get(node, node),
-                    "ProxyJump cycle: %s" % " -> ".join(trail + [node, nxt])))
-            elif color[nxt] == WHITE:
-                visit(nxt, trail + [node])
-        color[node] = BLACK
-
-    for n in list(graph):
-        if color[n] == WHITE:
-            visit(n, [])
+    for start in list(graph):
+        if color[start] != WHITE:
+            continue
+        stack = [(start, iter(graph.get(start, [])), [start])]
+        color[start] = GREY
+        while stack:
+            node, it, trail = stack[-1]
+            advanced = False
+            for nxt in it:
+                if nxt not in graph:
+                    continue
+                if color[nxt] == GREY:
+                    findings.append(Finding(
+                        "error", where_of.get(node, node),
+                        "ProxyJump cycle: %s"
+                        % " -> ".join(trail + [nxt])))
+                elif color[nxt] == WHITE:
+                    color[nxt] = GREY
+                    stack.append((nxt, iter(graph.get(nxt, [])),
+                                  trail + [nxt]))
+                    advanced = True
+                    break
+            if not advanced:
+                color[node] = BLACK
+                stack.pop()
 
 def main(argv=None):
     p = argparse.ArgumentParser(
@@ -465,8 +611,11 @@ def main(argv=None):
               "dangerous options.)")
     else:
         for r in rows:
-            print("%s %s: %s" % (r["level"].upper(), r["where"],
-                                 r["message"]))
+            clean = lambda t: "".join(
+                "\\u%04x" % ord(c) if ord(c) < 0x20 or ord(c) == 0x7f
+                else c for c in str(t))
+            print("%s %s: %s" % (r["level"].upper(), clean(r["where"]),
+                                 clean(r["message"])))
     return 1 if any(r["level"] == "error" for r in rows) else 0
 
 
